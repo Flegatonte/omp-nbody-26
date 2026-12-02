@@ -43,7 +43,7 @@ static void *checked_calloc(size_t n, size_t size)
 {
     void *p = calloc(n, size);
     if (!p) {
-        fprintf(stderr, "Cannot allocate spatial hash table\n");
+        fprintf(stderr, "Cannot allocate N-body auxiliary memory\n");
         exit(EXIT_FAILURE);
     }
     return p;
@@ -99,7 +99,7 @@ static Cell *find_slot(HashTable *table, Coord c)
 }
 
 static double interaction(unsigned i, unsigned j, double (*pos)[3],
-                          double cut2, double (*forces)[3], int parallel)
+                          double cut2, double (*forces)[3])
 {
     double rij[3], d2 = 0.0;
     for (unsigned k = 0; k < 3; ++k) {
@@ -110,15 +110,8 @@ static double interaction(unsigned i, unsigned j, double (*pos)[3],
         double d = sqrt(d2), d3 = d * d2;
         for (unsigned k = 0; k < 3; ++k) {
             double f = -rij[k] / d3;
-            if (parallel) {
-                #pragma omp atomic update
-                forces[i][k] += f;
-                #pragma omp atomic update
-                forces[j][k] -= f;
-            } else {
-                forces[i][k] += f;
-                forces[j][k] -= f;
-            }
+            forces[i][k] += f;
+            forces[j][k] -= f;
         }
         return -1.0 / d;
     }
@@ -214,7 +207,7 @@ static void build_ranges(const HashTable *table, unsigned nbodies,
    the reference bodies belonging to this range. */
 static double process_range(HashTable *table, WorkRange range,
                             double (*pos)[3], double cut2,
-                            double (*forces)[3], int parallel)
+                            double (*forces)[3])
 {
     double ene = 0.0;
     for (size_t s = range.start.slot;
@@ -238,7 +231,7 @@ static double process_range(HashTable *table, WorkRange range,
                             unsigned i = a->indices[u];
                             unsigned j = b->indices[v];
                             if (a == b && j <= i) continue;
-                            ene += interaction(i, j, pos, cut2, forces, parallel);
+                            ene += interaction(i, j, pos, cut2, forces);
                         }
                     }
                 }
@@ -256,7 +249,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
     if (!(cut2 > 0.0) || !isfinite(cut2)) {
         for (unsigned i = 0; i < nbodies; ++i)
             for (unsigned j = i + 1; j < nbodies; ++j)
-                ene += interaction(i, j, pos, cut2, forces, 0);
+                ene += interaction(i, j, pos, cut2, forces);
         return ene;
     }
     double L = sqrt(cut2);
@@ -300,6 +293,9 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
 #endif
     WorkRange *ranges = checked_calloc((size_t)requested, sizeof(*ranges));
 
+    /* Shared directory of pointers; each thread owns one force array. */
+    double (**private_forces)[3] = NULL;
+
     /* 5. Partition using the actual team size, then execute in parallel. */
     #pragma omp parallel num_threads(requested) if(requested > 1) reduction(+:ene)
     {
@@ -308,6 +304,9 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         #pragma omp single
         {
             build_ranges(&table, nbodies, total, actual, ranges);
+            if (actual > 1)
+                private_forces = checked_calloc((size_t)actual,
+                                                sizeof(*private_forces));
 #ifdef NBODY_DIAGNOSTICS
             fprintf(stderr, "Candidates: %" PRIu64 "; threads: %d\n", total, actual);
             for (int t = 0; t < actual; ++t)
@@ -315,8 +314,34 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
                         t, ranges[t].weight);
 #endif
         } /* implicit barrier publishes all ranges */
-        ene += process_range(&table, ranges[tid], pos, cut2, forces, actual > 1);
+        if (actual == 1) {
+            /* No competing writers: accumulate directly in the output. */
+            ene += process_range(&table, ranges[tid], pos, cut2, forces);
+        } else {
+            /* Allocate and initialize this thread's complete force array. */
+            double (*local)[3] = checked_calloc(nbodies, sizeof(*local));
+            private_forces[tid] = local;
+
+            ene += process_range(&table, ranges[tid], pos, cut2, local);
+
+            /* Publish every pointer and all partial forces before merging. */
+            #pragma omp barrier
+
+            /* Each output body is written by exactly one thread. */
+            #pragma omp for schedule(static)
+            for (unsigned i = 0; i < nbodies; ++i) {
+                for (unsigned k = 0; k < 3; ++k) {
+                    double sum = private_forces[0][i][k];
+                    for (int t = 1; t < actual; ++t)
+                        sum += private_forces[t][i][k];
+                    forces[i][k] += sum;
+                }
+            } /* implicit barrier: no reader still uses local arrays */
+
+            free(local);
+        }
     }
+    free(private_forces);
     free(ranges);
 
     /* 6. Release auxiliary data; forces retain their original ordering. */
