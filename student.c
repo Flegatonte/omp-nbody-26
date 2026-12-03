@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <omp.h>
 #include <inttypes.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 /* Provisional minimum estimated candidate pairs per requested thread. */
 #ifndef MIN_WORK_PER_THREAD
@@ -206,7 +209,7 @@ static void build_ranges(const HashTable *table, unsigned nbodies,
 }
 
 /* One reference body versus a contiguous range in a neighboring cell.
-   The four scalar reductions are left to the compiler to vectorize.
+   AVX-512 masked vector kernel on supported targets, scalar fallback.
    Each destination force index in the inner loop is distinct. */
 static double interact_row(double xi, double yi, double zi,
                            const double *restrict x,
@@ -218,23 +221,50 @@ static double interact_row(double xi, double yi, double zi,
                            double *outx, double *outy, double *outz)
 {
     double sx = 0.0, sy = 0.0, sz = 0.0, ene = 0.0;
-    for (unsigned v = begin; v < count; ++v) {
-        double rx = xi - x[v];
-        double ry = yi - y[v];
-        double rz = zi - z[v];
-        double d2 = rx * rx + ry * ry + rz * rz;
+    unsigned v = begin;
+#if defined(__AVX512F__)
+    /* Eight distinct partners per vector. Masked arithmetic and stores
+       leave rejected pairs untouched. */
+    const __m512d vx = _mm512_set1_pd(xi), vy = _mm512_set1_pd(yi);
+    const __m512d vz = _mm512_set1_pd(zi), vc = _mm512_set1_pd(cut2);
+    const __m512d one = _mm512_set1_pd(1.0);
+    __m512d ax = _mm512_setzero_pd(), ay = ax, az = ax, ae = ax;
+    for (; count - v >= 8; v += 8) {
+        __m512d rx = _mm512_sub_pd(vx, _mm512_loadu_pd(x + v));
+        __m512d ry = _mm512_sub_pd(vy, _mm512_loadu_pd(y + v));
+        __m512d rz = _mm512_sub_pd(vz, _mm512_loadu_pd(z + v));
+        __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rx,rx),
+                            _mm512_mul_pd(ry,ry)), _mm512_mul_pd(rz,rz));
+        __mmask8 valid = _mm512_cmp_pd_mask(d2, vc, _CMP_LE_OQ);
+        if (!valid) continue;
+        __m512d d = _mm512_maskz_sqrt_pd(valid, d2);
+        __m512d inv = _mm512_maskz_div_pd(valid, one, d);
+        __m512d inv3 = _mm512_mul_pd(_mm512_mul_pd(inv, inv), inv);
+        /* Positive displacement times 1/r^3; the reference body receives
+           the negative contribution and each partner the positive one. */
+        __m512d tx = _mm512_maskz_mul_pd(valid, rx, inv3);
+        __m512d ty = _mm512_maskz_mul_pd(valid, ry, inv3);
+        __m512d tz = _mm512_maskz_mul_pd(valid, rz, inv3);
+        ax = _mm512_sub_pd(ax, tx); ay = _mm512_sub_pd(ay, ty);
+        az = _mm512_sub_pd(az, tz); ae = _mm512_sub_pd(ae, inv);
+        _mm512_mask_storeu_pd(fx+v, valid, _mm512_add_pd(_mm512_maskz_loadu_pd(valid, fx+v), tx));
+        _mm512_mask_storeu_pd(fy+v, valid, _mm512_add_pd(_mm512_maskz_loadu_pd(valid, fy+v), ty));
+        _mm512_mask_storeu_pd(fz+v, valid, _mm512_add_pd(_mm512_maskz_loadu_pd(valid, fz+v), tz));
+    }
+    sx = _mm512_reduce_add_pd(ax); sy = _mm512_reduce_add_pd(ay);
+    sz = _mm512_reduce_add_pd(az); ene = _mm512_reduce_add_pd(ae);
+#endif
+    /* Scalar remainder and portable fallback. */
+    for (; v < count; ++v) {
+        double rx = xi - x[v], ry = yi - y[v], rz = zi - z[v];
+        double d2 = rx*rx + ry*ry + rz*rz;
         if (d2 <= cut2) {
-            double d = sqrt(d2), d3 = d * d2;
-            double tx = -rx / d3;
-            double ty = -ry / d3;
-            double tz = -rz / d3;
-            sx += tx;
-            sy += ty;
-            sz += tz;
-            fx[v] -= tx;
-            fy[v] -= ty;
-            fz[v] -= tz;
-            ene += -1.0 / d;
+            double d = sqrt(d2), inv = 1.0 / d;
+            double inv3 = inv * inv * inv;
+            double tx = rx * inv3, ty = ry * inv3, tz = rz * inv3;
+            sx -= tx; sy -= ty; sz -= tz;
+            fx[v] += tx; fy[v] += ty; fz[v] += tz;
+            ene -= inv;
         }
     }
     /* Return the three partial sums to the caller. */
