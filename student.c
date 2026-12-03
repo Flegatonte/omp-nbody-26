@@ -19,7 +19,9 @@ typedef struct {
     Coord coord;
     unsigned count;       /* count == 0: empty hash slot */
     unsigned inserted;
-    unsigned *indices;
+    unsigned offset;       /* first body in the packed spatial order */
+    double *x, *y, *z;     /* contiguous slices of the position arrays */
+    unsigned *indices;    /* original body indices */
     uint64_t external;     /* bodies in lexicographically later neighboring cells */
 } Cell;
 
@@ -203,11 +205,48 @@ static void build_ranges(const HashTable *table, unsigned nbodies,
     }
 }
 
-/* Same cell-pair traversal as the serial baseline, restricted to
-   the reference bodies belonging to this range. */
+/* One reference body versus a contiguous range in a neighboring cell.
+   The four scalar reductions are left to the compiler to vectorize.
+   Each destination force index in the inner loop is distinct. */
+static double interact_row(double xi, double yi, double zi,
+                           const double *restrict x,
+                           const double *restrict y,
+                           const double *restrict z,
+                           double *restrict fx, double *restrict fy,
+                           double *restrict fz, unsigned begin,
+                           unsigned count, double cut2,
+                           double *outx, double *outy, double *outz)
+{
+    double sx = 0.0, sy = 0.0, sz = 0.0, ene = 0.0;
+    for (unsigned v = begin; v < count; ++v) {
+        double rx = xi - x[v];
+        double ry = yi - y[v];
+        double rz = zi - z[v];
+        double d2 = rx * rx + ry * ry + rz * rz;
+        if (d2 <= cut2) {
+            double d = sqrt(d2), d3 = d * d2;
+            double tx = -rx / d3;
+            double ty = -ry / d3;
+            double tz = -rz / d3;
+            sx += tx;
+            sy += ty;
+            sz += tz;
+            fx[v] -= tx;
+            fy[v] -= ty;
+            fz[v] -= tz;
+            ene += -1.0 / d;
+        }
+    }
+    /* Return the three partial sums to the caller. */
+    *outx = sx;
+    *outy = sy;
+    *outz = sz;
+    return ene;
+}
+
+/* Same cell-pair traversal and weighted ranges as V2. */
 static double process_range(HashTable *table, WorkRange range,
-                            double (*pos)[3], double cut2,
-                            double (*forces)[3])
+                            double cut2, double *fx, double *fy, double *fz)
 {
     double ene = 0.0;
     for (size_t s = range.start.slot;
@@ -227,12 +266,19 @@ static double process_range(HashTable *table, WorkRange range,
                     Cell *b = find_slot(table, c);
                     if (!b->count) continue;
                     for (unsigned u = lo; u < hi; ++u) {
-                        for (unsigned v = 0; v < b->count; ++v) {
-                            unsigned i = a->indices[u];
-                            unsigned j = b->indices[v];
-                            if (a == b && j <= i) continue;
-                            ene += interaction(i, j, pos, cut2, forces);
-                        }
+                        /* Cells are filled in increasing original index order.
+                           In the same cell, v > u counts each pair once. */
+                        unsigned begin = a == b ? u + 1 : 0;
+                        unsigned i = a->offset + u;
+                        double sx, sy, sz;
+                        ene += interact_row(a->x[u], a->y[u], a->z[u],
+                                            b->x, b->y, b->z,
+                                            fx + b->offset, fy + b->offset,
+                                            fz + b->offset, begin, b->count,
+                                            cut2, &sx, &sy, &sz);
+                        fx[i] += sx;
+                        fy[i] += sy;
+                        fz[i] += sz;
                     }
                 }
     }
@@ -267,18 +313,32 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         ++cell->count;
     }
 
-    /* 2. Allocate exactly enough indices for each cell. */
+    /* 2. Exclusive prefix sum of cell populations. Four backing arrays
+       provide contiguous per-cell slices without many small allocations. */
+    double *positions = checked_calloc((size_t)nbodies * 3, sizeof(double));
+    double *x = positions, *y = x + nbodies, *z = y + nbodies;
+    unsigned *indices = checked_calloc(nbodies, sizeof(*indices));
+    unsigned offset = 0;
     for (size_t s = 0; s < table.capacity; ++s) {
         Cell *cell = &table.slots[s];
-        if (cell->count != 0)
-            cell->indices = checked_calloc(cell->count, sizeof(unsigned));
+        if (!cell->count) continue;
+        cell->offset = offset;
+        cell->x = x + offset;
+        cell->y = y + offset;
+        cell->z = z + offset;
+        cell->indices = indices + offset;
+        offset += cell->count;
     }
 
-    /* 3. Fill arrays with original body indices. */
+    /* 3. Fill coordinates and original indices in spatial order. */
     for (unsigned i = 0; i < nbodies; ++i) {
         Coord c = body_coord(pos[i], L);
         Cell *cell = find_slot(&table, c);
-        cell->indices[cell->inserted++] = i;
+        unsigned u = cell->inserted++;
+        cell->x[u] = pos[i][0];
+        cell->y[u] = pos[i][1];
+        cell->z[u] = pos[i][2];
+        cell->indices[u] = i;
     }
 
     /* 4. Estimate the candidate workload and choose team size. */
@@ -294,7 +354,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
     WorkRange *ranges = checked_calloc((size_t)requested, sizeof(*ranges));
 
     /* Shared directory of pointers; each thread owns one force array. */
-    double (**private_forces)[3] = NULL;
+    double **private_forces = NULL;
 
     /* 5. Partition using the actual team size, then execute in parallel. */
     #pragma omp parallel num_threads(requested) if(requested > 1) reduction(+:ene)
@@ -304,9 +364,8 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         #pragma omp single
         {
             build_ranges(&table, nbodies, total, actual, ranges);
-            if (actual > 1)
-                private_forces = checked_calloc((size_t)actual,
-                                                sizeof(*private_forces));
+            private_forces = checked_calloc((size_t)actual,
+                                            sizeof(*private_forces));
 #ifdef NBODY_DIAGNOSTICS
             fprintf(stderr, "Candidates: %" PRIu64 "; threads: %d\n", total, actual);
             for (int t = 0; t < actual; ++t)
@@ -314,39 +373,38 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
                         t, ranges[t].weight);
 #endif
         } /* implicit barrier publishes all ranges */
-        if (actual == 1) {
-            /* No competing writers: accumulate directly in the output. */
-            ene += process_range(&table, ranges[tid], pos, cut2, forces);
-        } else {
-            /* Allocate and initialize this thread's complete force array. */
-            double (*local)[3] = checked_calloc(nbodies, sizeof(*local));
-            private_forces[tid] = local;
+        /* Even one thread needs spatially ordered SoA force storage. */
+        double *local = checked_calloc((size_t)nbodies * 3, sizeof(*local));
+        double *fx = local, *fy = fx + nbodies, *fz = fy + nbodies;
+        private_forces[tid] = local;
+        ene += process_range(&table, ranges[tid], cut2, fx, fy, fz);
 
-            ene += process_range(&table, ranges[tid], pos, cut2, local);
+        #pragma omp barrier
 
-            /* Publish every pointer and all partial forces before merging. */
-            #pragma omp barrier
-
-            /* Each output body is written by exactly one thread. */
-            #pragma omp for schedule(static)
-            for (unsigned i = 0; i < nbodies; ++i) {
-                for (unsigned k = 0; k < 3; ++k) {
-                    double sum = private_forces[0][i][k];
-                    for (int t = 1; t < actual; ++t)
-                        sum += private_forces[t][i][k];
-                    forces[i][k] += sum;
-                }
-            } /* implicit barrier: no reader still uses local arrays */
-
-            free(local);
-        }
+        /* One owner per packed body; restore the original output order. */
+        #pragma omp for schedule(static)
+        for (unsigned i = 0; i < nbodies; ++i) {
+            double sx = private_forces[0][i];
+            double sy = private_forces[0][(size_t)nbodies + i];
+            double sz = private_forces[0][(size_t)nbodies * 2 + i];
+            for (int t = 1; t < actual; ++t) {
+                sx += private_forces[t][i];
+                sy += private_forces[t][(size_t)nbodies + i];
+                sz += private_forces[t][(size_t)nbodies * 2 + i];
+            }
+            unsigned original = indices[i];
+            forces[original][0] += sx;
+            forces[original][1] += sy;
+            forces[original][2] += sz;
+        } /* implicit barrier protects the private arrays until all reads finish */
+        free(local);
     }
     free(private_forces);
     free(ranges);
 
     /* 6. Release auxiliary data; forces retain their original ordering. */
-    for (size_t s = 0; s < table.capacity; ++s)
-        free(table.slots[s].indices);
+    free(indices);
+    free(positions);
     free(table.slots);
     return ene;
 }
